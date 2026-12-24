@@ -58,11 +58,13 @@ impl Os {
 }
 
 /// Whether `id` is safe to put on a command line (also through `cmd.exe` and `sh -c`):
-/// letters, digits and `. _ + @ / : -`, not starting with `-`.
+/// letters, digits and `. _ + @ / : -`, not starting with `-`, `/` or `.` (a switch or a
+/// local path) and not a URL. Ids still come from the developer, not from users.
 #[must_use]
 pub fn valid_package_id(id: &str) -> bool {
     !id.is_empty()
-        && !id.starts_with('-')
+        && !id.starts_with(['-', '/', '.'])
+        && !id.contains("://")
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "._+@/:-".contains(c))
@@ -166,8 +168,11 @@ impl Manager {
             Self::Flatpak => &["flatpak", "install", "--noninteractive", "flathub", package],
             // A fresh system may have no package index yet; apt needs the refresh to find it.
             Self::Apt => {
+                // Fixed PATH: `sudo` may keep the user's, which would pick the programs.
+                // `;`, not `&&`: a broken third-party repo must not block the install.
                 refresh = format!(
-                    "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y {package}"
+                    "PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH; apt-get update; \
+                     DEBIAN_FRONTEND=noninteractive apt-get install -y {package}"
                 );
                 &["sh", "-c", &refresh]
             }

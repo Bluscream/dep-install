@@ -73,7 +73,20 @@ fn invalid_package_ids_are_never_offered() {
     assert!(valid_package_id("org.openrgb.OpenRGB"));
     assert!(valid_package_id("python3.12+extra@1:2/x"));
     for bad in [
-        "", "-rf", "a b", "a;b", "a&b", "a|b", "a'b", "a\"b", "$(x)", "a`b", "a%b",
+        "",
+        "-rf",
+        "/force",
+        "./x.deb",
+        "https://e.com/x.rpm",
+        "a b",
+        "a;b",
+        "a&b",
+        "a|b",
+        "a'b",
+        "a\"b",
+        "$(x)",
+        "a`b",
+        "a%b",
     ] {
         assert!(!valid_package_id(bad), "{bad:?}");
     }
@@ -81,13 +94,13 @@ fn invalid_package_ids_are_never_offered() {
 
 #[test]
 fn apt_refreshes_the_index_first() {
-    assert_eq!(
-        Manager::Apt.install_argv("openrgb"),
-        [
-            "sh",
-            "-c",
-            "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y openrgb"
-        ]
+    let argv = Manager::Apt.install_argv("openrgb");
+    assert_eq!(argv[..2], ["sh", "-c"]);
+    let script = &argv[2];
+    assert!(script.starts_with("PATH=/usr/sbin:/usr/bin:/sbin:/bin; export PATH;"));
+    assert!(
+        script
+            .ends_with("apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y openrgb")
     );
 }
 

@@ -53,10 +53,32 @@ impl fmt::Display for Error {
     }
 }
 
-impl std::error::Error for Error {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Spawn(e) => Some(e),
+            _ => None,
+        }
+    }
+}
 
-/// Windows' `ERROR_CANCELLED`, used as the exit code when UAC is declined.
-const CANCELLED: i32 = 1223;
+/// Printed by the elevation script when UAC is declined (Win32 `ERROR_CANCELLED`, 1223,
+/// anywhere in the exception chain). A marker, not an exit code, so an installer that
+/// itself exits 1223 is not mistaken for a declined prompt.
+const CANCELLED_MARKER: &str = "__DEP_INSTALL_UAC_DECLINED__";
+
+/// Programs that need elevation on Windows, at their fixed install location (never a
+/// user-writable `PATH` entry, which would get the UAC prompt).
+fn windows_elevated_program(name: &str) -> Result<PathBuf, Error> {
+    let known = match name {
+        "choco" => std::env::var_os("ProgramData")
+            .map(|d| PathBuf::from(d).join(r"chocolatey\bin\choco.exe")),
+        _ => None,
+    };
+    known
+        .filter(|p| p.is_file())
+        .ok_or_else(|| Error::ProgramNotFound(name.to_owned()))
+}
 
 /// Where root-run programs may come from: never a user-writable `PATH` entry.
 const SYSTEM_DIRS: &[&str] = &["/usr/bin", "/usr/sbin", "/bin", "/sbin"];
@@ -78,7 +100,17 @@ fn powershell() -> PathBuf {
 
 /// Single-quoted PowerShell string literal.
 fn ps_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    // PowerShell also treats the typographic quotes U+2018–U+201B as single quotes.
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for c in s.chars() {
+        if matches!(c, '\'' | '\u{2018}'..='\u{201B}') {
+            out.push(c);
+        }
+        out.push(c);
+    }
+    out.push('\'');
+    out
 }
 
 impl InstallPlan {
@@ -101,13 +133,15 @@ impl InstallPlan {
             return Ok(cmd);
         }
         if cfg!(windows) {
-            let path =
-                which::which(program).map_err(|_| Error::ProgramNotFound(program.clone()))?;
+            let path = windows_elevated_program(program)?;
             // Every token is a fixed flag or a validated package id (no spaces or quotes),
             // so joining with spaces is unambiguous.
             let script = format!(
                 "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath {} -ArgumentList {} \
-                 -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode }} catch {{ exit {CANCELLED} }}",
+                 -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode }} catch {{ \
+                 $e = $_.Exception; while ($e) {{ if ($e.NativeErrorCode -eq 1223) {{ \
+                 Write-Output '{CANCELLED_MARKER}'; exit 1 }}; $e = $e.InnerException }}; \
+                 [Console]::Error.WriteLine($_.ToString()); exit 1 }}",
                 ps_quote(&path.to_string_lossy()),
                 ps_quote(&args.join(" ")),
             );
@@ -135,10 +169,13 @@ impl InstallPlan {
         let mut cmd = self.command(elevation)?;
         hide_console(&mut cmd);
         let out = cmd.output().map_err(Error::Spawn)?;
+        let declined = cfg!(windows)
+            && self.needs_elevation
+            && String::from_utf8_lossy(&out.stdout).contains(CANCELLED_MARKER);
         match out.status.code() {
             Some(0) => Ok(out),
-            Some(CANCELLED) if cfg!(windows) && self.needs_elevation => Err(Error::Cancelled),
-            // pkexec: 126 = dialog dismissed / not authorized.
+            _ if declined => Err(Error::Cancelled),
+            // pkexec: 126 = authentication dialog dismissed.
             Some(126) if !cfg!(windows) && self.needs_elevation && elevation == Elevation::Gui => {
                 Err(Error::Cancelled)
             }
