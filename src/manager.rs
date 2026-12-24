@@ -4,6 +4,7 @@ use std::fmt;
 
 /// A package manager this crate can drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum Manager {
     /// Windows Package Manager.
     Winget,
@@ -31,6 +32,7 @@ pub enum Manager {
 
 /// Operating system family, as far as package managers care.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Os {
     /// Windows.
     Windows,
@@ -55,9 +57,20 @@ impl Os {
     }
 }
 
+/// Whether `id` is safe to put on a command line (also through `cmd.exe` and `sh -c`):
+/// letters, digits and `. _ + @ / : -`, not starting with `-`.
+#[must_use]
+pub fn valid_package_id(id: &str) -> bool {
+    !id.is_empty()
+        && !id.starts_with('-')
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._+@/:-".contains(c))
+}
+
 impl Manager {
     /// Every manager, in no particular order.
-    pub const ALL: [Self; 11] = [
+    pub const ALL: &'static [Self] = &[
         Self::Winget,
         Self::Scoop,
         Self::Choco,
@@ -106,15 +119,19 @@ impl Manager {
         }
     }
 
+    /// The distribution's own package manager, which cannot install on image-based
+    /// (ostree) systems.
+    #[must_use]
+    pub const fn is_system(self) -> bool {
+        matches!(self, Self::Apt | Self::Dnf | Self::Pacman | Self::Zypper)
+    }
+
     /// Whether the install command must be run as administrator / root by us.
     /// Managers that ask for permission themselves (winget's UAC prompt, flatpak and
     /// rpm-ostree through polkit) return `false`.
     #[must_use]
     pub const fn needs_elevation(self) -> bool {
-        matches!(
-            self,
-            Self::Choco | Self::Apt | Self::Dnf | Self::Pacman | Self::Zypper
-        )
+        matches!(self, Self::Choco) || self.is_system()
     }
 
     /// Whether the package is only usable after a reboot (layered ostree packages).
@@ -124,48 +141,63 @@ impl Manager {
     }
 
     /// Non-interactive install command line for `package` (program first).
+    /// `package` must satisfy [`valid_package_id`].
     #[must_use]
     pub fn install_argv(self, package: &str) -> Vec<String> {
+        let refresh;
+        let nix_ref;
         let parts: &[&str] = match self {
             Self::Winget => &[
                 "winget",
                 "install",
-                "-e",
+                "--exact",
                 "--id",
                 package,
+                "--source",
+                "winget",
+                "--silent",
+                "--disable-interactivity",
                 "--accept-package-agreements",
                 "--accept-source-agreements",
             ],
             Self::Scoop => &["scoop", "install", package],
-            Self::Choco => &["choco", "install", "-y", package],
+            Self::Choco => &["choco", "install", "-y", "--no-progress", package],
             Self::Brew => &["brew", "install", package],
-            Self::Flatpak => &[
-                "flatpak",
-                "install",
-                "-y",
-                "--noninteractive",
-                "flathub",
-                package,
-            ],
-            Self::Apt => &["apt-get", "install", "-y", package],
+            Self::Flatpak => &["flatpak", "install", "--noninteractive", "flathub", package],
+            // A fresh system may have no package index yet; apt needs the refresh to find it.
+            Self::Apt => {
+                refresh = format!(
+                    "apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y {package}"
+                );
+                &["sh", "-c", &refresh]
+            }
             Self::Dnf => &["dnf", "install", "-y", package],
             Self::Pacman => &["pacman", "-S", "--needed", "--noconfirm", package],
-            Self::Zypper => &["zypper", "--non-interactive", "install", package],
+            Self::Zypper => &[
+                "zypper",
+                "--non-interactive",
+                "install",
+                "--auto-agree-with-licenses",
+                package,
+            ],
             Self::RpmOstree => &["rpm-ostree", "install", "--idempotent", package],
             Self::Nix => {
-                return vec![
-                    "nix".into(),
-                    "profile".into(),
-                    "install".into(),
-                    format!("nixpkgs#{package}"),
-                ];
+                nix_ref = format!("nixpkgs#{package}");
+                &[
+                    "nix",
+                    "--extra-experimental-features",
+                    "nix-command flakes",
+                    "profile",
+                    "install",
+                    &nix_ref,
+                ]
             }
         };
         parts.iter().map(|&s| s.to_owned()).collect()
     }
 
-    /// Preference rank (lower is offered first). On image-based (ostree) systems flatpak
-    /// leads and the mutable distro manager is dropped elsewhere.
+    /// Preference rank (lower is offered first; ties keep detection order). On
+    /// image-based systems Flatpak leads.
     #[must_use]
     pub const fn rank(self, immutable: bool) -> u8 {
         match self {

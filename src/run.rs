@@ -1,14 +1,16 @@
 //! Running an [`InstallPlan`].
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use crate::InstallPlan;
 
-/// How to get administrator / root rights when a plan needs them.
+/// How to get root rights on Linux/macOS when a plan needs them. Windows always uses UAC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Elevation {
-    /// Graphical prompt: `pkexec` on Linux, UAC on Windows. For GUI apps.
+    /// Graphical prompt through `pkexec`. For GUI apps.
     Gui,
     /// `sudo` in the inherited terminal. For CLI apps.
     Terminal,
@@ -16,21 +18,27 @@ pub enum Elevation {
 
 /// Why an install could not run or failed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum Error {
-    /// The plan needs root but no way to get it exists (e.g. no `pkexec`).
+    /// The plan needs root but there is no way to ask for it (no `pkexec` / `sudo`).
     NoElevation,
+    /// The installer program was not found where it is allowed to be run from.
+    ProgramNotFound(String),
+    /// The user declined the administrator prompt.
+    Cancelled,
     /// The command could not be started.
     Spawn(std::io::Error),
-    /// The command ran and failed.
+    /// The command ran and failed. Output is empty for elevated Windows runs, which
+    /// cannot be captured.
     Failed(Output),
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoElevation => {
-                f.write_str("no way to run the installer as administrator (pkexec not found)")
-            }
+            Self::NoElevation => f.write_str("no way to run the installer as administrator"),
+            Self::ProgramNotFound(p) => write!(f, "installer program not found: {p}"),
+            Self::Cancelled => f.write_str("the administrator prompt was declined"),
             Self::Spawn(e) => write!(f, "could not start the installer: {e}"),
             Self::Failed(out) => {
                 let err = String::from_utf8_lossy(&out.stderr);
@@ -47,48 +55,79 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// Windows' `ERROR_CANCELLED`, used as the exit code when UAC is declined.
+const CANCELLED: i32 = 1223;
+
+/// Where root-run programs may come from: never a user-writable `PATH` entry.
+const SYSTEM_DIRS: &[&str] = &["/usr/bin", "/usr/sbin", "/bin", "/sbin"];
+
+fn system_program(name: &str) -> Result<PathBuf, Error> {
+    SYSTEM_DIRS
+        .iter()
+        .map(|d| Path::new(d).join(name))
+        .find(|p| p.is_file())
+        .ok_or_else(|| Error::ProgramNotFound(name.to_owned()))
+}
+
+fn powershell() -> PathBuf {
+    std::env::var_os("SystemRoot").map_or_else(
+        || PathBuf::from("powershell.exe"),
+        |root| PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
+    )
+}
+
+/// Single-quoted PowerShell string literal.
+fn ps_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
 impl InstallPlan {
     /// The command to run, elevation wrapper included.
     ///
     /// # Errors
-    /// [`Error::NoElevation`] when root is needed and cannot be asked for.
+    /// [`Error::ProgramNotFound`] or [`Error::NoElevation`].
     pub fn command(&self, elevation: Elevation) -> Result<Command, Error> {
-        let (program, args) = self.argv.split_first().ok_or(Error::NoElevation)?;
+        let (program, args) = self
+            .argv
+            .split_first()
+            .ok_or_else(|| Error::ProgramNotFound(String::new()))?;
         if !self.needs_elevation {
-            let mut cmd = Command::new(program);
+            // Resolve first: on Windows this finds `.cmd` shims (Scoop), which std runs
+            // through cmd.exe with safe escaping.
+            let path =
+                which::which(program).map_err(|_| Error::ProgramNotFound(program.clone()))?;
+            let mut cmd = Command::new(path);
             cmd.args(args);
             return Ok(cmd);
         }
         if cfg!(windows) {
-            // UAC: PowerShell's Start-Process -Verb RunAs; -Wait so we see the result.
-            let quoted: Vec<String> = args
-                .iter()
-                .map(|a| format!("'{}'", a.replace('\'', "''")))
-                .collect();
+            let path =
+                which::which(program).map_err(|_| Error::ProgramNotFound(program.clone()))?;
+            // Every token is a fixed flag or a validated package id (no spaces or quotes),
+            // so joining with spaces is unambiguous.
             let script = format!(
-                "$p = Start-Process -FilePath '{program}' -ArgumentList {} -Verb RunAs -Wait -PassThru; exit $p.ExitCode",
-                if quoted.is_empty() {
-                    "@()".to_owned()
-                } else {
-                    quoted.join(",")
-                }
+                "$ErrorActionPreference = 'Stop'; try {{ $p = Start-Process -FilePath {} -ArgumentList {} \
+                 -Verb RunAs -Wait -PassThru -WindowStyle Hidden; exit $p.ExitCode }} catch {{ exit {CANCELLED} }}",
+                ps_quote(&path.to_string_lossy()),
+                ps_quote(&args.join(" ")),
             );
-            let mut cmd = Command::new("powershell");
+            let mut cmd = Command::new(powershell());
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
             return Ok(cmd);
         }
         let wrapper = match elevation {
-            Elevation::Gui => which::which("pkexec").map_err(|_| Error::NoElevation)?,
-            Elevation::Terminal => which::which("sudo").map_err(|_| Error::NoElevation)?,
-        };
-        // pkexec needs an absolute program path.
-        let program = which::which(program).map_err(|_| Error::NoElevation)?;
+            Elevation::Gui => system_program("pkexec"),
+            Elevation::Terminal => system_program("sudo"),
+        }
+        .map_err(|_| Error::NoElevation)?;
         let mut cmd = Command::new(wrapper);
-        cmd.arg(program).args(args);
+        cmd.arg(system_program(program)?).args(args);
         Ok(cmd)
     }
 
-    /// Runs the plan and waits. Output is captured (shown to the user on failure).
+    /// Runs the plan and waits. Output is captured (show it to the user on failure).
+    /// Re-check the dependency afterwards: some managers exit non-zero when it was
+    /// already installed.
     ///
     /// # Errors
     /// See [`Error`].
@@ -96,10 +135,14 @@ impl InstallPlan {
         let mut cmd = self.command(elevation)?;
         hide_console(&mut cmd);
         let out = cmd.output().map_err(Error::Spawn)?;
-        if out.status.success() {
-            Ok(out)
-        } else {
-            Err(Error::Failed(out))
+        match out.status.code() {
+            Some(0) => Ok(out),
+            Some(CANCELLED) if cfg!(windows) && self.needs_elevation => Err(Error::Cancelled),
+            // pkexec: 126 = dialog dismissed / not authorized.
+            Some(126) if !cfg!(windows) && self.needs_elevation && elevation == Elevation::Gui => {
+                Err(Error::Cancelled)
+            }
+            _ => Err(Error::Failed(out)),
         }
     }
 }

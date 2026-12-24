@@ -9,15 +9,23 @@ package managers this machine has, or a download page.
   preferred and rpm-ostree is flagged as needing a reboot.
 - **Plan, then run:** `plan()` is pure (show the exact command, test without side effects);
   `run()` executes the one the user chose, elevating via UAC, `pkexec` or `sudo` only when needed.
+  A declined prompt is reported as `Error::Cancelled`.
+- **Safe by construction:** package ids are validated, root-run programs come only from system
+  directories (never a user-writable `PATH` entry), elevated Windows arguments are quoted.
+- **Start it afterwards:** `launch_command()` works for plain executables and Flatpaks.
 - **UI-agnostic:** works for GUI (Tauri, egui …) and CLI apps alike.
 - Only dependency: [`which`](https://crates.io/crates/which).
 
-```rust
+```rust,no_run
 use dep_install::{Dependency, Elevation, Host, Manager, Probe};
 
 const OPENRGB: Dependency = Dependency {
     name: "OpenRGB",
-    probes: &[Probe::Binary("openrgb"), Probe::Env("ProgramFiles", "OpenRGB/OpenRGB.exe")],
+    probes: &[
+        Probe::Binary("openrgb"),
+        Probe::Env("ProgramFiles", "OpenRGB/OpenRGB.exe"),
+        Probe::Flatpak("org.openrgb.OpenRGB"),
+    ],
     packages: &[
         (Manager::Winget, "OpenRGB.OpenRGB"),
         (Manager::Flatpak, "org.openrgb.OpenRGB"),
@@ -32,7 +40,7 @@ const OPENRGB: Dependency = Dependency {
 if !OPENRGB.is_installed() {
     let plans = OPENRGB.plan(&Host::detect());
     for p in &plans {
-        println!("{}: {}", p.manager, p.display());
+        println!("{}: {}", p.manager(), p.display());
     }
     // …let the user pick one, the download page, or cancel…
     if let Some(choice) = plans.first() {

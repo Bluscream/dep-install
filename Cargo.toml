@@ -2,11 +2,12 @@
 name = "dep-install"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
 license = "MIT"
 description = "Detect a missing external program and offer cross-platform ways to install it (winget, scoop, choco, brew, flatpak, apt, dnf, pacman, zypper, rpm-ostree, nix) or a download page."
 repository = "https://github.com/Bluscream/dep-install"
 keywords = ["install", "package-manager", "winget", "flatpak", "dependency"]
-categories = ["os", "command-line-utilities"]
+categories = ["os"]
 
 [dependencies]
 which = "7"
